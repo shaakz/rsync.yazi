@@ -6,15 +6,16 @@ local selected_or_hovered = ya.sync(function()
 	local paths = {}
 
 	-- count up selected files
-	for _, url in pairs(tab.selected) do
-		paths[#paths + 1] = tostring(url)
+	-- (`selected` holds Files, not Urls; `.path` drops any `search://` prefix)
+	for _, file in pairs(tab.selected) do
+		paths[#paths + 1] = tostring(file.url.path)
 	end
 
 	-- if no files are selected use the hovered file
 	-- a tab has folders which have files which have urls
 	if #paths == 0 and tab.current.hovered then
 		-- lua so we are 1 indexed
-		paths[1] = tostring(tab.current.hovered.url)
+		paths[1] = tostring(tab.current.hovered.url.path)
 	end
 	return paths
 end)
@@ -23,12 +24,12 @@ end)
 -- context with a state table of its own, so config has to be fetched over a sync
 -- block rather than read off `self`.
 local get_config = ya.sync(function(st)
-	local targets = {}
-	for _, t in ipairs(st.targets or {}) do
-		targets[#targets + 1] = { on = t.on, desc = t.desc, url = t.url }
+	local hosts = {}
+	for _, h in ipairs(st.hosts or {}) do
+		hosts[#hosts + 1] = { on = h.on, host = h.host, desc = h.desc }
 	end
 	return {
-		targets = targets,
+		hosts = hosts,
 		mkpath = st.mkpath ~= false,
 		extra_args = st.extra_args or {},
 	}
@@ -87,104 +88,32 @@ local set_progress = ya.sync(function(st, p)
 	ui.render()
 end)
 
--- Helper function to expand tilde (~) in a path
-local function expand_tilde(path)
-	if not path then
-		return nil
-	end
-
-	if path:sub(1, 1) == "~" then
-		local home = os.getenv("HOME") -- Get HOME environment variable
-		if not home then
-			-- Fallback for Windows-specific environment variables
-			home = os.getenv("USERPROFILE") -- Primary user profile directory on Windows
-		end
-		if home then
-			return home .. path:sub(2) -- Concatenate home path with the rest of the path
-		else
-			-- Fallback if HOME is not set
-			ya.notify({
-				title = "Rsync Plugin",
-				content = "Could not expand '~': HOME environment variable not set.",
-				level = "warn",
-				timeout = 5,
-			})
-			return path -- Return original path if home cannot be determined
-		end
-	end
-	return path -- Return original path if no tilde
+-- Turns what was typed into a folder relative to the remote home directory:
+-- "datasets", "~/datasets/" and "/datasets" all mean ~/datasets/. An empty
+-- string is the home directory itself.
+local function home_relative(folder)
+	folder = folder:match("^%s*(.-)%s*$"):gsub("^~", ""):gsub("^/+", ""):gsub("/+$", "")
+	return folder == "" and "" or folder .. "/"
 end
 
--- The destination is always a directory to copy *into*, so it needs a trailing
--- slash. `user@host:` already means "home directory" and is left alone.
-local function as_dir(dest)
-	dest = (dest or ""):match("^%s*(.-)%s*$")
-	if dest == "" then
-		return nil
-	end
-
-	-- Only expand tilde if it's a local path (doesn't contain ':')
-	if not dest:match(":") then
-		dest = expand_tilde(dest)
-		if not dest then
-			return nil
-		end
-	end
-
-	if not dest:match("/$") and not dest:match(":$") then
-		dest = dest .. "/"
-	end
-	return dest
-end
-
-local function cache_file()
-	-- `~/.local/state/yazi` already exists (yazi.log lives there) and, unlike the
-	-- plugin directory, survives `ya pkg upgrade`
-	return os.getenv("HOME") .. "/.local/state/yazi/rsync.yazi.last_target"
-end
-
-local function read_cache()
-	for _, path in ipairs({ cache_file(), os.getenv("HOME") .. "/.config/yazi/plugins/rsync.yazi/.last_target" }) do
-		local f = io.open(path, "r")
-		if f then
-			local value = f:read("*a"):match("^%s*(.-)%s*$")
-			f:close()
-			if value ~= "" then
-				return value
-			end
-		end
-	end
-	return ""
-end
-
-local function write_cache(dest)
-	local f = io.open(cache_file(), "w")
-	if f then
-		f:write(dest)
-		f:close()
-	end
-end
-
--- Offers the configured targets as a one-keypress menu. Escape returns nil and
--- the caller falls back to the plain input, which is how a destination that
--- isn't preconfigured stays reachable.
-local function pick_target(targets)
-	if #targets == 0 then
-		return nil
-	end
-
+local function pick_host(hosts)
 	local cands = {}
-	for _, t in ipairs(targets) do
-		cands[#cands + 1] = { on = t.on, desc = t.desc or t.url }
+	for _, h in ipairs(hosts) do
+		cands[#cands + 1] = { on = h.on, desc = h.desc or h.host }
 	end
 
 	local idx = ya.which({ cands = cands })
-	return idx and targets[idx] or nil
+	return idx and hosts[idx].host or nil
 end
 
--- `Child:read()` hands back an array of byte values rather than a string, so it
--- has to be reassembled. Unpacked in slices to keep off Lua's stack limit.
+-- Older yazi versions hand back an array of byte values from `Child:read()`
+-- rather than a string, so it has to be reassembled. Unpacked in slices to keep
+-- off Lua's stack limit.
 local function bytes_to_string(t)
+	if type(t) == "string" then
+		return t
+	end
+
 	local n = #t
 	if n == 0 then
 		return ""
@@ -227,6 +156,9 @@ end
 
 local function run_rsync(files, dest, config, mkpath)
 	local args = { "-ah", "--partial", "--no-motd", "--info=progress2", "--no-inc-recursive", "--outbuf=L" }
+	-- there's no terminal to answer a prompt on, and a machine that's switched off
+	-- should fail fast instead of hanging
+	args[#args + 1] = "--rsh=ssh -o BatchMode=yes -o ConnectTimeout=8"
 	if mkpath then
 		args[#args + 1] = "--mkpath"
 	end
@@ -236,6 +168,7 @@ local function run_rsync(files, dest, config, mkpath)
 
 	local child, err = Command("rsync")
 		:arg(args)
+		:arg("--")
 		:arg(files)
 		:arg(dest)
 		:stdout(Command.PIPED)
@@ -282,49 +215,46 @@ end
 
 function M:setup(opts)
 	opts = opts or {}
-	self.targets = opts.targets or {}
+	self.hosts = opts.hosts or {}
 	self.mkpath = opts.mkpath ~= false
 	self.bar_width = opts.bar_width or 10
 	self.status_order = opts.status_order or 1500
 	self.extra_args = opts.extra_args or {}
 end
 
-function M:entry(job)
+function M:entry()
 	ya.emit("escape", { visual = true })
 
-	local args = job.args or {}
-	local remote_target = args[1]
-	local remember = args.remember
 	local config = get_config()
+	if #config.hosts == 0 then
+		return ya.notify({
+			title = "Rsync",
+			content = "No hosts configured, see `setup()` in the README",
+			level = "warn",
+			timeout = 5,
+		})
+	end
 
 	local files = selected_or_hovered()
 	if #files == 0 then
 		return ya.notify({ title = "Rsync", content = "No files selected", level = "warn", timeout = 3 })
 	end
 
-	local picked
-	if not args.no_pick then -- yazi normalizes `--no-pick` to `no_pick`
-		picked = pick_target(config.targets)
+	local host = pick_host(config.hosts)
+	if not host then
+		return
 	end
 
-	local default_dest = picked and picked.url or remote_target
-	if not default_dest and remember then
-		default_dest = read_cache()
-	end
-
-	local dest, ok = ya.input({
-		title = "Rsync - [user]@[remote]:<destination folder>",
-		value = default_dest or nil,
-		pos = { "top-center", y = 3, w = 45 },
+	local folder, event = ya.input({
+		title = string.format("Rsync %d item(s) to %s:~/", #files, host),
+		pos = { "bottom-center", y = -3, w = 50 },
 	})
-	if ok ~= 1 then
+	if event ~= 1 then
 		return
 	end
 
-	dest = as_dir(dest)
-	if not dest then
-		return
-	end
+	folder = home_relative(folder)
+	local dest = host .. ":" .. folder
 
 	-- guarded so that an error mid-transfer can't leave the bar pinned to the
 	-- status line with no way to clear it
@@ -371,13 +301,9 @@ function M:entry(job)
 
 	ya.notify({
 		title = "Rsync Plugin",
-		content = string.format("Rsync Completed! %d item(s) -> %s", #files, dest),
+		content = string.format("Rsync Completed! %d item(s) -> %s:~/%s", #files, host, folder),
 		timeout = 3,
 	})
-
-	if remember then
-		write_cache(dest)
-	end
 end
 
 return M
